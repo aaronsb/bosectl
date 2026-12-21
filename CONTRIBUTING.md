@@ -35,6 +35,27 @@ Review will question the design and the evidence. The person who submits a chang
 
 The maintainer may push commits to your branch to finish a change, and will say what changed and why. Your commits stay in the history with your name on them.
 
+## Documentation
+
+The [documentation site](https://aaronsb.github.io/bosectl/) follows `integration`.
+Edit the guides in `docs/` and document APIs in the source. Zensical builds the
+guides. pdoc reads Python docstrings, rustdoc reads Rust doc comments and
+Doxygen reads the C++ headers.
+
+With Python 3.13, stable Rust and Doxygen on Linux, run these commands from
+the repository root to preview the whole site.
+
+```sh
+python3 -m venv build/docs-env
+. build/docs-env/bin/activate
+python -m pip install -r requirements-docs.txt
+make docs
+python -m http.server 8000 --bind 127.0.0.1 --directory build/site
+```
+
+Open [the local preview](http://127.0.0.1:8000/). Pull requests build and
+check the site. Pushes to `integration` publish it through GitHub Pages.
+
 ## Issues
 
 There are forms for bug reports, device reports and feature requests. A device report is useful even without code: which features work on your headphones, with the firmware version, helps the next person add support.

@@ -1,17 +1,18 @@
 """pybmap — Control Bluetooth audio devices over the BMAP protocol.
 
-Usage:
-    import pybmap
+```python
+import pybmap
 
-    with pybmap.connect() as dev:
-        print(dev.battery())
-        dev.set_cnc(8)
-        dev.set_eq(3, 0, -2)
-        dev.set_mode("quiet")
+with pybmap.connect() as dev:
+    print(dev.battery())
+    dev.set_cnc(8)
+    dev.set_eq(3, 0, -2)
+    dev.set_mode("quiet")
 
-    # Explicit MAC and device type:
-    with pybmap.connect(mac="68:F2:1F:XX:XX:XX", device_type="qc_ultra2") as dev:
-        ...
+# Explicit MAC and device type
+with pybmap.connect(mac="68:F2:1F:XX:XX:XX", device_type="qc_ultra2") as dev:
+    ...
+```
 """
 
 import errno

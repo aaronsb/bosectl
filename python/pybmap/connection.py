@@ -4,11 +4,12 @@ BmapConnection is the primary public API. It composes a transport with
 a device configuration to provide typed read/write methods for all
 supported features.
 
-Usage:
-    import pybmap
-    with pybmap.connect() as dev:
-        print(dev.battery())
-        dev.set_cnc(8)
+```python
+import pybmap
+with pybmap.connect() as dev:
+    print(dev.battery())
+    dev.set_cnc(8)
+```
 """
 
 from .constants import (
