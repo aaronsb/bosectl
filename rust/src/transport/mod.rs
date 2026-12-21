@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::io;
 
 use crate::error::{BmapError, BmapResult};
@@ -16,6 +17,7 @@ pub(crate) struct ConnectError {
 }
 
 impl ConnectError {
+    #[cfg(unix)]
     pub(crate) fn os(context: String) -> Self {
         let err = io::Error::last_os_error();
         Self {

@@ -7,7 +7,7 @@ use std::time::Duration;
 use windows_sys::Win32::Devices::Bluetooth::{AF_BTH, BTHPROTO_RFCOMM, SOCKADDR_BTH};
 use windows_sys::Win32::Networking::WinSock::{
     closesocket, connect, recv, send, setsockopt, socket, WSACleanup, WSAGetLastError,
-    WSAStartup, INVALID_SOCKET, SOCK_STREAM, SOCKET, SOCKET_ERROR, SOL_SOCKET, SO_RCVTIMEO,
+    WSAStartup, WSAETIMEDOUT, INVALID_SOCKET, SOCK_STREAM, SOCKET, SOCKET_ERROR, SOL_SOCKET, SO_RCVTIMEO,
     SO_SNDTIMEO, WSADATA,
 };
 
@@ -21,12 +21,12 @@ const MAX_STALE_CHUNKS: usize = 64;
 fn parse_bth_addr(mac: &str) -> BmapResult<u64> {
     let parts: Vec<&str> = mac.split(':').collect();
     if parts.len() != 6 {
-        return Err(BmapError::Connection(format!("MAC invalide : {}", mac)));
+        return Err(BmapError::Connection(format!("Invalid MAC address : {}", mac)));
     }
     let mut addr: u64 = 0;
     for part in parts {
         let byte = u8::from_str_radix(part, 16)
-            .map_err(|_| BmapError::Connection(format!("Octet MAC invalide : {}", part)))?;
+            .map_err(|_| BmapError::Connection(format!("Invalid MAC byte : {}", part)))?;
         addr = (addr << 8) | (byte as u64);
     }
     Ok(addr)
@@ -43,9 +43,6 @@ fn wsa_err(context: String) -> ConnectError {
 pub struct WinRfcommTransport {
     sock: SOCKET,
 }
-
-unsafe impl Send for WinRfcommTransport {}
-unsafe impl Sync for WinRfcommTransport {}
 
 impl Drop for WinRfcommTransport {
     fn drop(&mut self) {
@@ -72,7 +69,7 @@ impl WinRfcommTransport {
             if ret != 0 {
                 return Err(ConnectError {
                     error: BmapError::Connection(format!(
-                        "WSAStartup KO: {}",
+                        "WSAStartup failed: {}",
                         io::Error::from_raw_os_error(ret)
                     )),
                     errno: Some(ret),
@@ -81,7 +78,7 @@ impl WinRfcommTransport {
 
             let sock = socket(AF_BTH as i32, SOCK_STREAM as i32, BTHPROTO_RFCOMM as i32);
             if sock == INVALID_SOCKET {
-                let err = wsa_err("Création socket AF_BTH impossible".into());
+                let err = wsa_err("Cannot create AF_BTH socket".into());
                 WSACleanup();
                 return Err(err);
             }
@@ -101,7 +98,7 @@ impl WinRfcommTransport {
                 size_of::<SOCKADDR_BTH>() as i32,
             ) == SOCKET_ERROR
             {
-                return Err(wsa_err(format!("Connexion impossible à {} (ch {})", mac, channel)));
+                return Err(wsa_err(format!("Cannot connect to {} (ch {})", mac, channel)));
             }
 
             Ok(transport)
@@ -123,25 +120,32 @@ impl WinRfcommTransport {
     fn send_recv_inner(&self, packet: &[u8], drain: bool) -> BmapResult<Vec<u8>> {
         self.discard_pending();
 
-        let sent = unsafe { send(self.sock, packet.as_ptr(), packet.len() as i32, 0) };
-        if sent == SOCKET_ERROR {
-            let code = unsafe { WSAGetLastError() };
-            return Err(BmapError::Connection(format!(
-                "Envoi KO: {}",
-                io::Error::from_raw_os_error(code)
-            )));
+        let mut remaining = packet;
+        while !remaining.is_empty() {
+            let len = remaining.len().min(i32::MAX as usize) as i32;
+            let sent = unsafe { send(self.sock, remaining.as_ptr(), len, 0) };
+            if sent == SOCKET_ERROR {
+                return Err(wsa_err("Bluetooth send failed".into()).error);
+            }
+            if sent == 0 {
+                return Err(BmapError::Connection("Bluetooth socket closed during send".into()));
+            }
+            remaining = &remaining[sent as usize..];
         }
 
         std::thread::sleep(Duration::from_millis(200));
 
         let mut buf = [0u8; 4096];
         let n = unsafe { recv(self.sock, buf.as_mut_ptr(), buf.len() as i32, 0) };
-        if n <= 0 {
-            let code = unsafe { WSAGetLastError() };
-            return Err(BmapError::Timeout(format!(
-                "Aucune réponse: {}",
-                io::Error::from_raw_os_error(code)
-            )));
+        if n == 0 {
+            return Err(BmapError::Connection("Bluetooth socket closed during receive".into()));
+        }
+        if n == SOCKET_ERROR {
+            let error = wsa_err("Bluetooth receive failed".into());
+            if error.errno == Some(WSAETIMEDOUT) {
+                return Err(BmapError::Timeout("No Bluetooth response".into()));
+            }
+            return Err(error.error);
         }
 
         let mut data = buf[..n as usize].to_vec();
@@ -175,7 +179,7 @@ fn set_timeout_ms(sock: SOCKET, opt: i32, ms: u32) -> BmapResult<()> {
     if ret == SOCKET_ERROR {
         let code = unsafe { WSAGetLastError() };
         return Err(BmapError::Connection(format!(
-            "setsockopt KO: {}",
+            "setsockopt failed: {}",
             io::Error::from_raw_os_error(code)
         )));
     }
