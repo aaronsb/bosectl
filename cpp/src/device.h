@@ -110,6 +110,8 @@ struct DeviceConfig {
     /// `status` shows only settings the device has (NC 700), instead of "off" or
     /// "custom(0)" for the rest.
     bool status_supported_only = false;
+    /// New names must pass the Bose app's check (NC 700); see check_bose_music_name.
+    bool bose_music_names = false;
     std::optional<Addr> battery;
     /// Component IDs and display labels for multi-cell battery responses.
     std::vector<std::pair<uint8_t, std::string>> battery_components;
@@ -127,6 +129,10 @@ struct DeviceConfig {
     std::optional<Addr> sidetone;
     std::optional<Addr> auto_pause;
     std::optional<Addr> auto_answer;
+    /// CNC presets the button cycles through: [selected, step, step, step] (NC 700 [1.15]).
+    std::optional<Addr> cnc_presets;
+    /// Remember the last CNC level, bool (NC 700 [1.14]).
+    std::optional<Addr> cnc_persist;
     /// ANR mode address (QC35: off/high/wind/low at [1.6]).
     std::optional<Addr> anr;
     std::optional<Addr> pairing;
@@ -146,6 +152,8 @@ struct DeviceConfig {
     /// CNC is written with SETGET [1.5] payload [level, 1] (QC Earbuds);
     /// AudioSettings [31.10] and ModeConfig [31.6] writes are unavailable.
     bool cnc_direct_setget = false;
+    /// ANC on/off is bit 0 of CNC [1.5]'s flags byte: [steps, step, flags] (NC 700).
+    bool anc_in_cnc = false;
     /// Addresses the device can read but bosectl refuses to write, because
     /// no write to them has been checked on the hardware.
     std::vector<Addr> read_only;
@@ -205,6 +213,11 @@ inline std::vector<EqBand> parse_eq(const std::vector<uint8_t>& p) {
     return bands;
 }
 
+// Multipoint GET [1.10]: whether multipoint is on (bit 0).
+//
+// The byte holds three flags, as the Bose app reads them: bit 0 (0x01) on,
+// bit 1 (0x02) supported, bit 2 (0x04) can be turned off. The Bose app
+// shows its multipoint switch only when bit 2 is set. See NOTES.md.
 inline bool parse_multipoint(const std::vector<uint8_t>& p) {
     return !p.empty() && (p[0] & 0x01) != 0;
 }
