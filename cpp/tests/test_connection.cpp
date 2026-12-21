@@ -546,17 +546,6 @@ TEST(prince_set_wind_uses_mode_config_fallback) {
     ASSERT_EQ(last[4 + 38], 1);
 }
 
-TEST(prince_set_anc_rejects_missing_toggle) {
-    auto t = std::make_unique<MockTransport>();
-    BmapConnection dev(std::move(t), qc_prince());
-    bool threw = false;
-    try { dev.set_anc(false); } catch (const std::runtime_error& e) {
-        threw = true;
-        ASSERT_TRUE(std::string(e.what()).find("ANC") != std::string::npos);
-    }
-    ASSERT_TRUE(threw);
-}
-
 // ── Free slot / profile lookup / address check (mirror Python) ──────────────
 
 // A [31.6] STATUS frame in the 47-byte prince/QC45 ModeConfig layout.
@@ -752,6 +741,15 @@ TEST(set_mode_rejects_unexpected_op) {
     raw->add(31, 3, 0x03, {0});  // STATUS where RESULT/PROCESSING expected
     BmapConnection dev(std::unique_ptr<Transport>(raw), qc_prince());
     ASSERT_TRUE(throws_with<device_error>([&]{ dev.set_mode("quiet"); }, "Mode switch failed"));
+}
+
+TEST(set_anc_rejects_missing_toggle_before_sending) {
+    for (auto name : {"qc45", "qc_prince", "qc35", "qc_earbuds", "ultra_open"}) {
+        auto raw = new MockTransport();
+        BmapConnection dev(std::unique_ptr<Transport>(raw), *get_device(name));
+        ASSERT_TRUE(throws_with<unsupported_error>([&]{ dev.set_anc(false); }, "ANC"));
+        ASSERT_TRUE(raw->sent.empty());
+    }
 }
 
 TEST(unsupported_feature_is_unsupported_error) {

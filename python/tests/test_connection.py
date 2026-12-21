@@ -9,9 +9,9 @@ from pybmap.protocol import bmap_packet
 from pybmap.constants import OP_GET, OP_SETGET, OP_STATUS, OP_RESULT, OP_ERROR
 from pybmap.errors import (
     BmapError, BmapAuthError, BmapDeviceError,
-    BmapDesyncError, BmapConnectionError, BmapInvalidArgError,
+    BmapDesyncError, BmapConnectionError, BmapInvalidArgError, BmapUnsupportedError,
 )
-from pybmap.devices import qc_ultra2, qc_ultra2_earbuds, qc_prince, qc45
+from pybmap.devices import DEVICES, qc_ultra2, qc_ultra2_earbuds, qc_prince, qc45
 from pybmap.types import ModeConfig
 
 
@@ -324,12 +324,15 @@ class TestPrinceAudioModes:
         assert sent[4 + 35] == 5
         assert sent[4 + 38] == 1
 
-    def test_set_anc_fallback_rejects_unsupported_toggle(self):
-        transport = MockTransport()
-        dev = BmapConnection(transport, qc_prince)
 
-        with pytest.raises(BmapError, match="ANC on/off"):
-            dev.set_anc(False)
+@pytest.mark.parametrize("model", ["qc45", "qc_prince", "qc35", "qc_earbuds", "ultra_open"])
+def test_set_anc_rejects_missing_toggle_before_sending(model):
+    transport = MockTransport()
+    dev = BmapConnection(transport, DEVICES[model])
+
+    with pytest.raises(BmapUnsupportedError):
+        dev.set_anc(False)
+    assert transport.sent == []
 
 
 class TestErrorHandling:
