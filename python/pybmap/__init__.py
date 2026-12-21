@@ -39,7 +39,7 @@ from .types import (
 from .protocol import bmap_packet, parse_response, parse_all_responses
 from .constants import OP_SETGET, OP_STATUS
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 
 def connect(mac=None, device_type=None):
