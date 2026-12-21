@@ -10,6 +10,8 @@
 
 **Control Bose headphones from Linux and macOS — no app, no cloud, no account.**
 
+**[Browse the API reference and hardware guides](https://aaronsb.github.io/bosectl/)** for Python, Rust and C++.
+
 ![bosectl CLI](docs/media/screenshot.png)
 
 Libraries in Python, Rust, and C++ implementing the Bose BMAP protocol
@@ -37,7 +39,7 @@ the desktop through BlueZ. On Arch it's in the AUR as `bosectl-qt`.
 | **QuietComfort Earbuds**    | CNC 0-10 via direct SETGET            | 3-band | —              | 4 fixed modes         | Remap                  | Verified (`lando`) |
 | **QuietComfort 45**         | CNC 0-10 via ModeConfig               | 3-band | —              | 2 user slots          | Remap                  | Verified (`duran`) |
 | **Ultra Open Earbuds**      | — (open-ear)                          | 3-band | —              | switch only           | —                      | Partial (`serena`), from device report |
-| **Noise Cancelling Headphones 700** | CNC 0-10 via direct SETGET    | read   | —              | —                     | —                      | Verified (`goodyear`) |
+| **Noise Cancelling Headphones 700** | ANC on/off, CNC 0-10, three presets and persistence | 3-band | — | — | Shortcut remap | Verified (`goodyear`) |
 
 ### Device Roadmap
 
@@ -235,7 +237,8 @@ Device differences (RFCOMM channel, init packets, feature availability) are
 expressed as config data. Devices with new payload layouts can point to
 device-specific parsers and builders.
 
-Full documentation: **[docs/architecture.md](docs/architecture.md)**
+Read the [architecture guide](docs/architecture.md) or
+[build the documentation locally](CONTRIBUTING.md#documentation).
 
 ## How It Works
 

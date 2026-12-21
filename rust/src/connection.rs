@@ -10,6 +10,40 @@ use crate::transport::Transport;
 /// The device name field is 32 bytes on every BMAP device seen so far.
 pub const MAX_NAME_BYTES: usize = 31;
 
+/// The Bose app (validateProductName) allows at most 26 bytes of UTF-8 and only
+/// letters, digits, spaces and these four symbols.
+pub const BOSE_MUSIC_MAX_NAME_BYTES: usize = 26;
+pub const BOSE_MUSIC_NAME_SYMBOLS: [char; 4] = ['-', '\'', '\u{2018}', '\u{2019}'];
+
+/// Whether the Bose app allows `c` in a name, from a subset of its rule.
+///
+/// The Bose app allows any Unicode letter or digit. bosectl allows ASCII
+/// letters and digits and the Latin-1 and Latin Extended-A letters
+/// (U+00C0-U+017F without the signs × and ÷), the same in all three
+/// languages, so it never sends a name the Bose app would refuse.
+fn is_bose_music_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || c == ' '
+        || BOSE_MUSIC_NAME_SYMBOLS.contains(&c)
+        || (('\u{C0}'..='\u{17F}').contains(&c) && c != '\u{D7}' && c != '\u{F7}')
+}
+
+/// Refuse a name the Bose app would not accept.
+pub fn check_bose_music_name(name: &str) -> BmapResult<()> {
+    if name.trim_matches(' ').is_empty() {
+        return Err(BmapError::InvalidArg("Name must not be empty".into()));
+    }
+    if !name.chars().all(is_bose_music_name_char) {
+        return Err(BmapError::InvalidArg(
+            "Name may only have letters, digits, spaces and - ' \u{2018} \u{2019}".into()));
+    }
+    if name.len() > BOSE_MUSIC_MAX_NAME_BYTES {
+        return Err(BmapError::InvalidArg(format!(
+            "Name must be at most {} bytes of UTF-8", BOSE_MUSIC_MAX_NAME_BYTES)));
+    }
+    Ok(())
+}
+
 /// Fall back to `default` for an optional status field, except on a desync:
 /// every later read on the same socket would be wrong too, so a snapshot
 /// built from defaults would hide it.
@@ -92,13 +126,19 @@ impl<T: Transport> BmapConnection<T> {
         Ok(self.check_reply(&data, addr)?.payload)
     }
 
-    fn setget(&self, addr: Addr, payload: &[u8]) -> BmapResult<BmapResponse> {
+    /// Refuse a write to an address the config marks read-only.
+    fn check_writable(&self, addr: Addr) -> BmapResult<()> {
         if self.config.read_only.contains(&addr) {
             return Err(BmapError::Unsupported(format!(
                 "{} can read [{}.{}] but bosectl does not write it yet: \
                  no write has been checked on this device",
                 self.config.info.name, addr.0, addr.1)));
         }
+        Ok(())
+    }
+
+    fn setget(&self, addr: Addr, payload: &[u8]) -> BmapResult<BmapResponse> {
+        self.check_writable(addr)?;
         let pkt = bmap_packet(addr.0, addr.1, Operator::SetGet, payload);
         let data = self.transport.send_recv(&pkt)?;
         self.check_reply(&data, addr)
@@ -290,6 +330,22 @@ impl<T: Transport> BmapConnection<T> {
         Ok(parse_bool(&payload))
     }
 
+    /// The three CNC steps the headphones' button cycles through
+    /// (NC 700 [1.15]: [selected index, step, step, step]).
+    pub fn cnc_presets(&self) -> BmapResult<[u8; 3]> {
+        let p = self.get(self.addr(self.config.cnc_presets)?)?;
+        if p.len() < 4 {
+            return Err(BmapError::Device { message: "Invalid or empty response".into(), code: 0 });
+        }
+        Ok([p[1], p[2], p[3]])
+    }
+
+    /// Whether the headphones remember the last CNC level (NC 700 [1.14]).
+    pub fn cnc_persist(&self) -> BmapResult<bool> {
+        let payload = self.get(self.addr(self.config.cnc_persist)?)?;
+        Ok(parse_bool(&payload))
+    }
+
     /// Voice prompts (enabled, language_name).
     pub fn prompts(&self) -> BmapResult<(bool, &'static str)> {
         let addr = self.addr(self.config.voice_prompts)?;
@@ -371,6 +427,8 @@ impl<T: Transport> BmapConnection<T> {
             "sidetone" => self.config.sidetone.is_some(),
             "auto_pause" => self.config.auto_pause.is_some(),
             "auto_answer" => self.config.auto_answer.is_some(),
+            "cnc_presets" => self.config.cnc_presets.is_some(),
+            "cnc_persist" => self.config.cnc_persist.is_some(),
             "anr" => self.config.anr.is_some(),
             "routing" => self.config.routing.is_some(),
             "source" => self.config.source.is_some(),
@@ -431,12 +489,45 @@ impl<T: Transport> BmapConnection<T> {
         if level > 10 {
             return Err(BmapError::InvalidArg("CNC level must be 0-10".into()));
         }
+        if self.anc_in_cnc() {
+            // ANC stays as it was; see cnc_write_with_anc_on.
+            let (_, enabled) = self.cnc_step_and_flag()?;
+            return self.cnc_write_with_anc_on(level, enabled, || Ok(()));
+        }
         if self.config.cnc_direct_setget {
             let addr = self.addr(self.config.cnc)?;
             self.setget(addr, &[level, 1])?;
             return Ok(());
         }
         self.update_audio_settings(Some(level), None, None, None)
+    }
+
+    /// Set the three CNC steps the button cycles through (0-10 each).
+    ///
+    /// Writing [1.15] makes the headphones switch to the selected preset, so
+    /// the selected index is the preset equal to the current CNC step (else
+    /// the first), and [1.5] is then written back to keep CNC as it was.
+    /// The NC 700 refuses a [1.15] write while ANC is off (ERROR InvalidData),
+    /// so the write runs with ANC on (see cnc_write_with_anc_on).
+    pub fn set_cnc_presets(&self, first: u8, second: u8, third: u8) -> BmapResult<()> {
+        let steps = [first, second, third];
+        if steps.iter().any(|&s| s > 10) {
+            return Err(BmapError::InvalidArg("CNC preset must be 0-10".into()));
+        }
+        let presets = self.addr(self.config.cnc_presets)?;
+        self.check_writable(presets)?;
+        let (step, enabled) = self.cnc_step_and_flag()?;
+        let selected = steps.iter().position(|&s| s == step).unwrap_or(0) as u8;
+        self.cnc_write_with_anc_on(step, enabled, || {
+            self.setget(presets, &[selected, first, second, third]).map(|_| ())
+        })
+    }
+
+    /// Set whether the headphones remember the last CNC level.
+    pub fn set_cnc_persist(&self, enabled: bool) -> BmapResult<()> {
+        let addr = self.addr(self.config.cnc_persist)?;
+        self.setget(addr, &[if enabled { 1 } else { 0 }])?;
+        Ok(())
     }
 
     /// Set spatial audio mode ("off"=0, "room"=1, "head"=2).
@@ -452,7 +543,65 @@ impl<T: Transport> BmapConnection<T> {
 
     /// Toggle Active Noise Cancellation on/off.
     pub fn set_anc(&self, enabled: bool) -> BmapResult<()> {
+        if self.anc_in_cnc() {
+            let addr = self.addr(self.config.cnc)?;
+            let (step, was_on) = self.cnc_step_and_flag()?;
+            if !enabled {
+                self.setget(addr, &[step, 0])?;
+                return Ok(());
+            }
+            // Switching ANC on ignores the step and recalls the selected
+            // preset, so the step is written again once ANC is on.
+            if !was_on {
+                self.setget(addr, &[step, 1])?;
+            }
+            self.setget(addr, &[step, 1])?;
+            return Ok(());
+        }
         self.update_audio_settings(None, None, None, Some(enabled))
+    }
+
+    /// Whether ANC on/off is bit 0 of CNC [1.5]'s flags byte
+    /// ([steps, step, flags]), as on the NC 700 (config `anc_in_cnc`).
+    fn anc_in_cnc(&self) -> bool {
+        self.config.anc_in_cnc
+    }
+
+    /// Current CNC step and ANC enabled (flags bit 0) from CNC [1.5].
+    fn cnc_step_and_flag(&self) -> BmapResult<(u8, bool)> {
+        let p = self.get(self.addr(self.config.cnc)?)?;
+        if p.len() < 3 {
+            return Err(BmapError::Device { message: "Invalid or empty response".into(), code: 0 });
+        }
+        Ok((p[1], p[2] & 0x01 != 0))
+    }
+
+    /// Run `write` with ANC on, then leave CNC at `step` and ANC as `enabled`.
+    ///
+    /// A [1.5] write that switches ANC on or off ignores its step: switching
+    /// on recalls the selected preset, switching off keeps the step. So with
+    /// ANC off, ANC is switched on first, the step is written while ANC is on,
+    /// and ANC is switched off again, also when `write` fails.
+    fn cnc_write_with_anc_on<F>(&self, step: u8, enabled: bool, write: F) -> BmapResult<()>
+    where
+        F: FnOnce() -> BmapResult<()>,
+    {
+        let cnc = self.addr(self.config.cnc)?;
+        let ready = if enabled {
+            Ok(())
+        } else {
+            self.setget(cnc, &[step, 1]).map(|_| ())
+        };
+        // Result::and evaluates the restoration even after a failed write
+        // and keeps the first error. Never repeat a failed enable.
+        let result = ready.and_then(|_| {
+            write().and(self.setget(cnc, &[step, 1]).map(|_| ()))
+        });
+        if enabled {
+            result
+        } else {
+            result.and(self.setget(cnc, &[step, 0]).map(|_| ()))
+        }
     }
 
     /// Toggle Wind Block on/off.
@@ -471,6 +620,9 @@ impl<T: Transport> BmapConnection<T> {
                 p.get(3).copied().unwrap_or(1),
                 p.get(4).copied().unwrap_or(1),
             ))
+        } else if self.anc_in_cnc() {
+            let (step, enabled) = self.cnc_step_and_flag()?;
+            Ok((step, 0, 0, 0, enabled as u8))
         } else {
             let mc = self.current_mode_config()?;
             Ok((
@@ -532,8 +684,12 @@ impl<T: Transport> BmapConnection<T> {
         Ok(())
     }
 
-    /// Set device name.
+    /// Set device name. A device with `bose_music_names` takes only names the
+    /// Bose app accepts (`check_bose_music_name`).
     pub fn set_name(&self, name: &str) -> BmapResult<()> {
+        if self.config.bose_music_names {
+            check_bose_music_name(name)?;
+        }
         if name.len() > MAX_NAME_BYTES {
             return Err(BmapError::InvalidArg(format!(
                 "Name must be at most {} bytes of UTF-8", MAX_NAME_BYTES)));
@@ -792,20 +948,203 @@ mod tests {
         assert_eq!(mock_qc_ultra2().battery().unwrap(), 80);
     }
 
-    #[test]
-    fn test_nc700_refuses_unchecked_writes_before_sending() {
-        let dev = BmapConnection::new(MockTransport::new(), devices::nc700());
-        let results = [
-            dev.set_name("Desk"),
-            dev.set_eq(1, 0, 0),
-            dev.set_multipoint(true),
-            dev.set_sidetone("low"),
-        ];
-        for r in results {
-            assert!(matches!(r, Err(BmapError::Unsupported(ref m)) if m.contains("does not write it yet")),
-                    "{:?}", r);
+    fn nc700_with(responses: &[(u8, u8, &[u8])]) -> BmapConnection<MockTransport> {
+        let mut t = MockTransport::new();
+        for &(fblock, func, payload) in responses {
+            t.add(fblock, func, 0x03, payload);
         }
+        BmapConnection::new(t, devices::nc700())
+    }
+
+    fn get_pkt(fblock: u8, func: u8) -> Vec<u8> {
+        bmap_packet(fblock, func, Operator::Get, &[])
+    }
+
+    fn setget_pkt(fblock: u8, func: u8, payload: &[u8]) -> Vec<u8> {
+        bmap_packet(fblock, func, Operator::SetGet, payload)
+    }
+
+    #[test]
+    fn test_nc700_set_cnc_with_anc_on_is_one_write() {
+        let dev = nc700_with(&[(1, 5, &[0x0b, 0x05, 0x01])]);
+        dev.set_cnc(5).unwrap();
+        assert_eq!(*dev.transport.sent.borrow(), vec![get_pkt(1, 5), setget_pkt(1, 5, &[5, 1])]);
+    }
+
+    #[test]
+    fn test_nc700_set_cnc_with_anc_off_keeps_anc_off() {
+        let dev = nc700_with(&[(1, 5, &[0x0b, 0x02, 0x00])]);
+        dev.set_cnc(4).unwrap();
+        assert_eq!(*dev.transport.sent.borrow(), vec![
+            get_pkt(1, 5),
+            setget_pkt(1, 5, &[4, 1]),
+            setget_pkt(1, 5, &[4, 1]),
+            setget_pkt(1, 5, &[4, 0]),
+        ]);
+    }
+
+    #[test]
+    fn test_nc700_anc_state_masks_flags_bit_0() {
+        let dev = nc700_with(&[(1, 5, &[0x0b, 0x05, 0x02])]);
+        assert_eq!(dev.audio_settings().unwrap(), (5, 0, 0, 0, 0));
+        let dev = nc700_with(&[(1, 5, &[0x0b, 0x05, 0x03])]);
+        assert_eq!(dev.audio_settings().unwrap().4, 1);
+    }
+
+    #[test]
+    fn test_nc700_set_anc_writes_current_step_and_flag() {
+        let dev = nc700_with(&[(1, 5, &[0x0b, 0x03, 0x01])]);
+        dev.set_anc(false).unwrap();
+        assert_eq!(*dev.transport.sent.borrow(), vec![get_pkt(1, 5), setget_pkt(1, 5, &[3, 0])]);
+    }
+
+    #[test]
+    fn test_nc700_set_anc_on_from_off_keeps_the_step() {
+        // On hardware, [4, 1] with ANC off answered 0b 03 01: switching on
+        // recalled preset 0 (step 3) instead of step 4.
+        let dev = nc700_with(&[(1, 5, &[0x0b, 0x04, 0x00])]);
+        dev.set_anc(true).unwrap();
+        assert_eq!(*dev.transport.sent.borrow(), vec![
+            get_pkt(1, 5),
+            setget_pkt(1, 5, &[4, 1]),
+            setget_pkt(1, 5, &[4, 1]),
+        ]);
+    }
+
+    #[test]
+    fn test_nc700_set_anc_on_when_on_is_one_write() {
+        let dev = nc700_with(&[(1, 5, &[0x0b, 0x04, 0x01])]);
+        dev.set_anc(true).unwrap();
+        assert_eq!(*dev.transport.sent.borrow(), vec![get_pkt(1, 5), setget_pkt(1, 5, &[4, 1])]);
+    }
+
+    #[test]
+    fn test_set_cnc_presets_refuses_read_only_before_sending() {
+        let mut config = devices::nc700();
+        config.read_only = &[Addr(1, 15)];
+        let mut t = MockTransport::new();
+        t.add(1, 5, 0x03, &[0x0b, 0x02, 0x00]);
+        let dev = BmapConnection::new(t, config);
+        assert!(matches!(dev.set_cnc_presets(0, 5, 10), Err(BmapError::Unsupported(_))));
         assert!(dev.transport.sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn test_nc700_set_cnc_presets_with_anc_on_selects_current_step() {
+        let dev = nc700_with(&[(1, 5, &[0x0b, 0x05, 0x01]), (1, 15, &[1, 0, 5, 10])]);
+        dev.set_cnc_presets(0, 5, 10).unwrap();
+        assert_eq!(*dev.transport.sent.borrow(), vec![
+            get_pkt(1, 5),
+            setget_pkt(1, 15, &[1, 0, 5, 10]),
+            setget_pkt(1, 5, &[5, 1]),
+        ]);
+    }
+
+    #[test]
+    fn test_nc700_set_cnc_presets_restores_anc_off_when_the_write_fails() {
+        // No [1.15] mock: the write fails with a device error.
+        let dev = nc700_with(&[(1, 5, &[0x0b, 0x02, 0x00])]);
+        assert!(matches!(dev.set_cnc_presets(0, 5, 10), Err(BmapError::Device { .. })));
+        let sent = dev.transport.sent.borrow();
+        assert_eq!(sent[sent.len() - 2..], [setget_pkt(1, 5, &[2, 1]), setget_pkt(1, 5, &[2, 0])]);
+    }
+
+    #[test]
+    fn test_nc700_set_cnc_presets_refuses_out_of_range_before_sending() {
+        let dev = nc700_with(&[]);
+        assert!(matches!(dev.set_cnc_presets(0, 5, 11), Err(BmapError::InvalidArg(_))));
+        assert!(dev.transport.sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn test_nc700_cnc_presets_and_persist() {
+        let dev = nc700_with(&[(1, 15, &[0, 3, 4, 9]), (1, 14, &[0])]);
+        assert_eq!(dev.cnc_presets().unwrap(), [3, 4, 9]);
+        assert!(!dev.cnc_persist().unwrap());
+        dev.set_cnc_persist(true).unwrap();
+        assert_eq!(dev.transport.sent.borrow().last().unwrap(), &setget_pkt(1, 14, &[1]));
+    }
+
+    #[test]
+    fn test_anc_in_cnc_only_on_nc700() {
+        for name in ["qc_ultra2", "qc_ultra2_earbuds", "qc35", "qc_prince", "qc_earbuds", "qc45", "ultra_open"] {
+            assert!(!devices::get_device(name).unwrap().anc_in_cnc, "{}", name);
+        }
+        assert!(devices::nc700().anc_in_cnc);
+    }
+
+    #[test]
+    fn test_nc700_refuses_multipoint_write_before_sending() {
+        let dev = BmapConnection::new(MockTransport::new(), devices::nc700());
+        let r = dev.set_multipoint(true);
+        assert!(matches!(r, Err(BmapError::Unsupported(ref m)) if m.contains("does not write it yet")),
+                "{:?}", r);
+        assert!(dev.transport.sent.borrow().is_empty());
+    }
+
+    // Writes checked on the 700 with bosectl; each reply is the 700's own.
+    #[test]
+    fn test_nc700_writes_send_the_checked_packets() {
+        let mut t = MockTransport::new();
+        t.add(1, 2, 0x03, b"\x00Test 700");
+        t.add(1, 7, 0x03, &[0xf6,0x0a,0x01,0x00, 0xf6,0x0a,0x00,0x01, 0xf6,0x0a,0x00,0x02]);
+        t.add(1, 11, 0x03, &[0x01, 0x03, 0x0f]);
+        let dev = BmapConnection::new(t, devices::nc700());
+        dev.set_name("Test 700").unwrap();
+        dev.set_eq(1, 0, 0).unwrap();
+        dev.set_sidetone("low").unwrap();
+        let mut name = vec![1, 2, 2, 8];
+        name.extend_from_slice(b"Test 700");
+        assert_eq!(*dev.transport.sent.borrow(), vec![
+            name,
+            vec![1, 7, 2, 2, 1, 0], vec![1, 7, 2, 2, 0, 1], vec![1, 7, 2, 2, 0, 2],
+            vec![1, 11, 2, 2, 1, 3],
+        ]);
+    }
+
+    // The Bose app's name check. The owner of a 700 tried these in the Bose
+    // app: 27 digits were too long, and so were 14 "é" (28 bytes).
+    // In a separate test, the Bose app refused a name with an emoji.
+    #[test]
+    fn test_nc700_names_the_bose_app_accepts_are_sent() {
+        for name in ["1".repeat(26), "é".repeat(13), "User's NC-700".into(), "User\u{2019}s NC-700".into()] {
+            let mut t = MockTransport::new();
+            let mut reply = vec![0];
+            reply.extend_from_slice(name.as_bytes());
+            t.add(1, 2, 0x03, &reply);
+            let dev = BmapConnection::new(t, devices::nc700());
+            dev.set_name(&name).unwrap();
+            assert_eq!(dev.transport.sent.borrow().len(), 1, "{}", name);
+        }
+    }
+
+    #[test]
+    fn test_nc700_names_the_bose_app_refuses_are_not_sent() {
+        let cases = [
+            ("1".repeat(27), "at most 26 bytes"),
+            ("é".repeat(14), "at most 26 bytes"),
+            ("\u{1F601}".into(), "letters, digits"),
+            ("Mine!".into(), "letters, digits"),
+            ("a\tb".into(), "letters, digits"),
+            ("\u{65e5}\u{672c}".into(), "letters, digits"),
+            ("   ".into(), "empty"),
+            ("".into(), "empty"),
+        ];
+        for (name, problem) in cases {
+            let dev = BmapConnection::new(MockTransport::new(), devices::nc700());
+            let r = dev.set_name(&name);
+            assert!(matches!(r, Err(BmapError::InvalidArg(ref m)) if m.contains(problem)), "{:?}: {:?}", name, r);
+            assert!(dev.transport.sent.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn test_other_devices_keep_31_bytes_and_any_character() {
+        let mut t = MockTransport::new();
+        t.add(1, 2, 0x03, b"\x00Party! #1");
+        let dev = BmapConnection::new(t, devices::qc_ultra2());
+        dev.set_name("Party! #1").unwrap();
+        assert_eq!(dev.transport.sent.borrow().len(), 1);
     }
 
     #[test]
@@ -1198,10 +1537,13 @@ mod tests {
     }
 
     #[test]
-    fn test_prince_set_anc_rejects_missing_toggle() {
-        let t = MockTransport::new();
-        let dev = BmapConnection::new(t, devices::qc_prince());
-        assert!(dev.set_anc(false).is_err());
+    fn test_set_anc_rejects_missing_toggle_before_sending() {
+        for name in ["qc45", "qc_prince", "qc35", "qc_earbuds", "ultra_open"] {
+            let config = devices::get_device(name).unwrap();
+            let dev = BmapConnection::new(MockTransport::new(), config);
+            assert!(matches!(dev.set_anc(false), Err(BmapError::Unsupported(_))), "{}", name);
+            assert!(dev.transport.sent.borrow().is_empty(), "{}", name);
+        }
     }
 
     // ── Free slot / profile lookup / address check (mirror Python) ─────

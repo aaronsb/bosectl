@@ -66,25 +66,156 @@ TEST(status_leaves_mode_empty_when_mode_read_fails) {
     ASSERT_TRUE(dev.status().mode.empty());
 }
 
-TEST(nc700_refuses_unchecked_writes_before_sending) {
+TEST(nc700_refuses_multipoint_write_before_sending) {
     auto raw = new MockTransport();
     BmapConnection dev(std::unique_ptr<Transport>(raw), nc700());
-    std::vector<std::function<void()>> writes = {
-        [&] { dev.set_name("Desk"); },
-        [&] { dev.set_eq(1, 0, 0); },
-        [&] { dev.set_multipoint(true); },
-        [&] { dev.set_sidetone("low"); },
-    };
-    for (auto& write : writes) {
-        bool refused = false;
-        try { write(); }
-        catch (const unsupported_error& error) {
-            refused = std::string(error.what()).find("does not write it yet") != std::string::npos;
-        }
-        catch (...) {}  // any other outcome, such as a sent write's device error, fails below
-        ASSERT_TRUE(refused);
+    bool refused = false;
+    try { dev.set_multipoint(true); }
+    catch (const unsupported_error& error) {
+        refused = std::string(error.what()).find("does not write it yet") != std::string::npos;
     }
+    catch (...) {}  // any other outcome, such as a sent write's device error, fails below
+    ASSERT_TRUE(refused);
     ASSERT_TRUE(raw->sent.empty());
+}
+
+// Writes checked on the 700 with bosectl; each reply is the 700's own.
+TEST(nc700_writes_send_the_checked_packets) {
+    auto raw = new MockTransport();
+    raw->add(1, 2, 0x03, {0x00, 'T', 'e', 's', 't', ' ', '7', '0', '0'});
+    raw->add(1, 7, 0x03, {0xf6,0x0a,0x01,0x00, 0xf6,0x0a,0x00,0x01, 0xf6,0x0a,0x00,0x02});
+    raw->add(1, 11, 0x03, {0x01, 0x03, 0x0f});
+    BmapConnection dev(std::unique_ptr<Transport>(raw), nc700());
+    dev.set_name("Test 700");
+    dev.set_eq(1, 0, 0);
+    dev.set_sidetone("low");
+    std::vector<std::vector<uint8_t>> expected = {
+        {1, 2, 2, 8, 'T', 'e', 's', 't', ' ', '7', '0', '0'},
+        {1, 7, 2, 2, 1, 0}, {1, 7, 2, 2, 0, 1}, {1, 7, 2, 2, 0, 2},
+        {1, 11, 2, 2, 1, 3},
+    };
+    ASSERT_TRUE(raw->sent == expected);
+}
+
+using Packets = std::vector<std::vector<uint8_t>>;
+
+static std::vector<uint8_t> get_pkt(uint8_t f, uint8_t n) { return bmap_packet(f, n, Operator::Get); }
+static std::vector<uint8_t> setget_pkt(uint8_t f, uint8_t n, std::vector<uint8_t> p) {
+    return bmap_packet(f, n, Operator::SetGet, p);
+}
+
+TEST(nc700_set_cnc_with_anc_on_is_one_write) {
+    auto raw = new MockTransport();
+    raw->add(1, 5, 0x03, {0x0b, 0x05, 0x01});
+    BmapConnection dev(std::unique_ptr<Transport>(raw), nc700());
+    dev.set_cnc(5);
+    ASSERT_EQ(raw->sent, (Packets{get_pkt(1, 5), setget_pkt(1, 5, {5, 1})}));
+}
+
+TEST(nc700_set_cnc_with_anc_off_keeps_anc_off) {
+    auto raw = new MockTransport();
+    raw->add(1, 5, 0x03, {0x0b, 0x02, 0x00});
+    BmapConnection dev(std::unique_ptr<Transport>(raw), nc700());
+    dev.set_cnc(4);
+    ASSERT_EQ(raw->sent, (Packets{get_pkt(1, 5), setget_pkt(1, 5, {4, 1}),
+                                  setget_pkt(1, 5, {4, 1}), setget_pkt(1, 5, {4, 0})}));
+}
+
+TEST(nc700_anc_state_masks_flags_bit_0) {
+    auto raw = new MockTransport();
+    raw->add(1, 5, 0x03, {0x0b, 0x05, 0x02});
+    BmapConnection dev(std::unique_ptr<Transport>(raw), nc700());
+    ASSERT_EQ((int)dev.audio_settings()[4], 0);
+    ASSERT_EQ((int)dev.audio_settings()[0], 5);
+}
+
+TEST(nc700_set_anc_writes_current_step_and_flag) {
+    auto raw = new MockTransport();
+    raw->add(1, 5, 0x03, {0x0b, 0x03, 0x01});
+    BmapConnection dev(std::unique_ptr<Transport>(raw), nc700());
+    dev.set_anc(false);
+    ASSERT_EQ(raw->sent, (Packets{get_pkt(1, 5), setget_pkt(1, 5, {3, 0})}));
+}
+
+// On hardware, [4, 1] with ANC off answered 0b 03 01: switching on recalled
+// preset 0 (step 3) instead of step 4.
+TEST(nc700_set_anc_on_from_off_keeps_the_step) {
+    auto raw = new MockTransport();
+    raw->add(1, 5, 0x03, {0x0b, 0x04, 0x00});
+    BmapConnection dev(std::unique_ptr<Transport>(raw), nc700());
+    dev.set_anc(true);
+    ASSERT_EQ(raw->sent, (Packets{get_pkt(1, 5), setget_pkt(1, 5, {4, 1}),
+                                  setget_pkt(1, 5, {4, 1})}));
+}
+
+TEST(nc700_set_anc_on_when_on_is_one_write) {
+    auto raw = new MockTransport();
+    raw->add(1, 5, 0x03, {0x0b, 0x04, 0x01});
+    BmapConnection dev(std::unique_ptr<Transport>(raw), nc700());
+    dev.set_anc(true);
+    ASSERT_EQ(raw->sent, (Packets{get_pkt(1, 5), setget_pkt(1, 5, {4, 1})}));
+}
+
+TEST(set_cnc_presets_refuses_read_only_before_sending) {
+    auto raw = new MockTransport();
+    raw->add(1, 5, 0x03, {0x0b, 0x02, 0x00});
+    auto config = nc700();
+    config.read_only.push_back({1, 15});
+    BmapConnection dev(std::unique_ptr<Transport>(raw), config);
+    bool refused = false;
+    try { dev.set_cnc_presets(0, 5, 10); } catch (const unsupported_error&) { refused = true; }
+    ASSERT_TRUE(refused);
+    ASSERT_TRUE(raw->sent.empty());
+}
+
+TEST(nc700_set_cnc_presets_with_anc_on_selects_current_step) {
+    auto raw = new MockTransport();
+    raw->add(1, 5, 0x03, {0x0b, 0x05, 0x01});
+    raw->add(1, 15, 0x03, {1, 0, 5, 10});
+    BmapConnection dev(std::unique_ptr<Transport>(raw), nc700());
+    dev.set_cnc_presets(0, 5, 10);
+    ASSERT_EQ(raw->sent, (Packets{get_pkt(1, 5), setget_pkt(1, 15, {1, 0, 5, 10}),
+                                  setget_pkt(1, 5, {5, 1})}));
+}
+
+TEST(nc700_set_cnc_presets_restores_anc_off_when_the_write_fails) {
+    auto raw = new MockTransport();  // no [1.15] response: ERROR FuncNotSupp
+    raw->add(1, 5, 0x03, {0x0b, 0x02, 0x00});
+    BmapConnection dev(std::unique_ptr<Transport>(raw), nc700());
+    bool threw = false;
+    try { dev.set_cnc_presets(0, 5, 10); } catch (const device_error&) { threw = true; }
+    ASSERT_TRUE(threw);
+    ASSERT_TRUE(raw->sent.size() >= 2);
+    ASSERT_EQ(raw->sent[raw->sent.size() - 2], setget_pkt(1, 5, {2, 1}));
+    ASSERT_EQ(raw->sent.back(), setget_pkt(1, 5, {2, 0}));
+}
+
+TEST(nc700_set_cnc_presets_refuses_out_of_range_before_sending) {
+    auto raw = new MockTransport();
+    BmapConnection dev(std::unique_ptr<Transport>(raw), nc700());
+    bool refused = false;
+    try { dev.set_cnc_presets(0, 5, 11); } catch (const std::invalid_argument&) { refused = true; }
+    ASSERT_TRUE(refused);
+    ASSERT_TRUE(raw->sent.empty());
+}
+
+TEST(nc700_cnc_presets_and_persist) {
+    auto raw = new MockTransport();
+    raw->add(1, 15, 0x03, {0, 3, 4, 9});
+    raw->add(1, 14, 0x03, {0});
+    BmapConnection dev(std::unique_ptr<Transport>(raw), nc700());
+    auto p = dev.cnc_presets();
+    ASSERT_EQ((int)p[0], 3); ASSERT_EQ((int)p[1], 4); ASSERT_EQ((int)p[2], 9);
+    ASSERT_FALSE(dev.cnc_persist());
+    dev.set_cnc_persist(true);
+    ASSERT_EQ(raw->sent.back(), setget_pkt(1, 14, {1}));
+}
+
+TEST(anc_in_cnc_only_on_nc700) {
+    for (const char* name : {"qc_ultra2", "qc_ultra2_earbuds", "qc35", "qc_prince",
+                             "qc_earbuds", "qc45", "ultra_open"})
+        ASSERT_FALSE(get_device(name)->anc_in_cnc);
+    ASSERT_TRUE(nc700().anc_in_cnc);
 }
 
 TEST(battery_empty_response) {
@@ -415,17 +546,6 @@ TEST(prince_set_wind_uses_mode_config_fallback) {
     ASSERT_EQ(last[4 + 38], 1);
 }
 
-TEST(prince_set_anc_rejects_missing_toggle) {
-    auto t = std::make_unique<MockTransport>();
-    BmapConnection dev(std::move(t), qc_prince());
-    bool threw = false;
-    try { dev.set_anc(false); } catch (const std::runtime_error& e) {
-        threw = true;
-        ASSERT_TRUE(std::string(e.what()).find("ANC") != std::string::npos);
-    }
-    ASSERT_TRUE(threw);
-}
-
 // ── Free slot / profile lookup / address check (mirror Python) ──────────────
 
 // A [31.6] STATUS frame in the 47-byte prince/QC45 ModeConfig layout.
@@ -621,6 +741,15 @@ TEST(set_mode_rejects_unexpected_op) {
     raw->add(31, 3, 0x03, {0});  // STATUS where RESULT/PROCESSING expected
     BmapConnection dev(std::unique_ptr<Transport>(raw), qc_prince());
     ASSERT_TRUE(throws_with<device_error>([&]{ dev.set_mode("quiet"); }, "Mode switch failed"));
+}
+
+TEST(set_anc_rejects_missing_toggle_before_sending) {
+    for (auto name : {"qc45", "qc_prince", "qc35", "qc_earbuds", "ultra_open"}) {
+        auto raw = new MockTransport();
+        BmapConnection dev(std::unique_ptr<Transport>(raw), *get_device(name));
+        ASSERT_TRUE(throws_with<unsupported_error>([&]{ dev.set_anc(false); }, "ANC"));
+        ASSERT_TRUE(raw->sent.empty());
+    }
 }
 
 TEST(unsupported_feature_is_unsupported_error) {
@@ -838,4 +967,54 @@ TEST(probe_sends_no_notifications_for_other_devices) {
             ASSERT_FALSE(packet[0] == 0x09 && packet[1] == 0x02);
         }
     }
+}
+
+// The Bose app's name check. The owner of a 700 tried these in the Bose app:
+// 27 digits were too long, and so were 14 "é" (28 bytes).
+// In a separate test, the Bose app refused a name with an emoji.
+static std::string repeat(const std::string& s, int n) {
+    std::string out;
+    for (int i = 0; i < n; ++i) out += s;
+    return out;
+}
+
+TEST(nc700_names_the_bose_app_accepts_are_sent) {
+    for (const std::string& name : {repeat("1", 26), repeat("\u00e9", 13),
+                                    std::string("User's NC-700"), std::string("User\u2019s NC-700")}) {
+        auto raw = new MockTransport();
+        std::vector<uint8_t> reply = {0x00};
+        reply.insert(reply.end(), name.begin(), name.end());
+        raw->add(1, 2, 0x03, reply);
+        BmapConnection dev(std::unique_ptr<Transport>(raw), nc700());
+        dev.set_name(name);
+        ASSERT_EQ(raw->sent.size(), size_t{1});
+    }
+}
+
+TEST(nc700_names_the_bose_app_refuses_are_not_sent) {
+    const std::vector<std::pair<std::string, std::string>> cases = {
+        {repeat("1", 27), "at most 26 bytes"},
+        {repeat("\u00e9", 14), "at most 26 bytes"},
+        {"\U0001F601", "letters, digits"},
+        {"Mine!", "letters, digits"},
+        {"a\tb", "letters, digits"},
+        {"\u65e5\u672c", "letters, digits"},
+        {std::string("\xC3", 1), "letters, digits"},
+        {"   ", "empty"},
+        {"", "empty"},
+    };
+    for (const auto& [name, problem] : cases) {
+        auto raw = new MockTransport();
+        BmapConnection dev(std::unique_ptr<Transport>(raw), nc700());
+        ASSERT_TRUE(throws_with<std::invalid_argument>([&] { dev.set_name(name); }, problem));
+        ASSERT_TRUE(raw->sent.empty());
+    }
+}
+
+TEST(other_devices_keep_31_bytes_and_any_character) {
+    auto raw = new MockTransport();
+    raw->add(1, 2, 0x03, {0x00, 'P', 'a', 'r', 't', 'y', '!', ' ', '#', '1'});
+    BmapConnection dev(std::unique_ptr<Transport>(raw), qc_ultra2());
+    dev.set_name("Party! #1");
+    ASSERT_EQ(raw->sent.size(), size_t{1});
 }

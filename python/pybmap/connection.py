@@ -4,11 +4,12 @@ BmapConnection is the primary public API. It composes a transport with
 a device configuration to provide typed read/write methods for all
 supported features.
 
-Usage:
-    import pybmap
-    with pybmap.connect() as dev:
-        print(dev.battery())
-        dev.set_cnc(8)
+```python
+import pybmap
+with pybmap.connect() as dev:
+    print(dev.battery())
+    dev.set_cnc(8)
+```
 """
 
 from .constants import (
@@ -27,6 +28,37 @@ from .devices import parsers
 
 # The device name field is 32 bytes on every BMAP device seen so far.
 MAX_NAME_BYTES = 31
+
+# The Bose app (validateProductName) allows at most 26 bytes of UTF-8 and only
+# letters, digits, spaces and these four symbols.
+BOSE_MUSIC_MAX_NAME_BYTES = 26
+BOSE_MUSIC_NAME_SYMBOLS = "-'\u2018\u2019"
+
+
+def _is_bose_music_name_char(char):
+    """Whether the Bose app allows char in a name, from a subset of its rule.
+
+    The Bose app allows any Unicode letter or digit. bosectl allows ASCII
+    letters and digits and the Latin-1 and Latin Extended-A letters
+    (U+00C0-U+017F without the signs \u00d7 and \u00f7), the same in all three
+    languages, so it never sends a name the Bose app would refuse.
+    """
+    code = ord(char)
+    return (code < 128 and char.isalnum()) or char == " " \
+        or char in BOSE_MUSIC_NAME_SYMBOLS \
+        or (0xC0 <= code <= 0x17F and code not in (0xD7, 0xF7))
+
+
+def check_bose_music_name(name):
+    """Raise BmapInvalidArgError unless the Bose app would accept name."""
+    if not name.strip(" "):
+        raise BmapInvalidArgError("Name must not be empty")
+    if not all(_is_bose_music_name_char(c) for c in name):
+        raise BmapInvalidArgError(
+            "Name may only have letters, digits, spaces and - ' \u2018 \u2019")
+    if len(name.encode("utf-8")) > BOSE_MUSIC_MAX_NAME_BYTES:
+        raise BmapInvalidArgError(
+            "Name must be at most %d bytes of UTF-8" % BOSE_MUSIC_MAX_NAME_BYTES)
 
 
 class BmapConnection:
@@ -318,6 +350,11 @@ class BmapConnection:
         if self.has_feature("audio_settings"):
             return self._get("audio_settings")
 
+        if self._anc_in_cnc():
+            step, enabled = self._cnc_step_and_flag()
+            return AudioSettings(cnc_level=step, auto_cnc=0, spatial=0,
+                                 wind_block=0, anc_toggle=enabled)
+
         config = self._current_mode_config()
         return AudioSettings(
             cnc_level=config.cnc_level,
@@ -326,6 +363,21 @@ class BmapConnection:
             wind_block=config.wind_block,
             anc_toggle=config.anc_toggle,
         )
+
+    def cnc_presets(self):
+        """The three CNC steps the headphones' button cycles through.
+
+        NC 700 [1.15]: [selected index, step, step, step]. Steps use the CNC
+        scale (0 = most cancelling).
+        """
+        payload = self._get_payload("cnc_presets")
+        if len(payload) < 4:
+            raise BmapDeviceError("Invalid or empty response")
+        return list(payload[1:4])
+
+    def cnc_persist(self):
+        """Whether the headphones remember the last CNC level (NC 700 [1.14])."""
+        return self._get("cnc_persist")
 
     def prompts(self):
         """Voice prompts (enabled, language_name) tuple."""
@@ -415,10 +467,16 @@ class BmapConnection:
         anc_toggle=on AND wind_block=off — wind block masks CNC changes.
 
         Uses direct [1.5] SETGET on devices without AudioSettingsConfig
-        (QC Earbuds), or [31.10] AudioSettingsConfig on newer devices.
+        (QC Earbuds), or [31.10] AudioSettingsConfig on newer devices. On a
+        device whose ANC on/off is the [1.5] enabled bit (NC 700), ANC stays
+        as it was.
         """
         if not 0 <= level <= 10:
             raise ValueError("CNC level must be 0-10, got %d" % level)
+        if self._anc_in_cnc():
+            _, enabled = self._cnc_step_and_flag()
+            self._cnc_write_with_anc_on(level, enabled)
+            return
         # QC Earbuds (and similar): use direct [1.5] CNC SETGET when available
         feat = self._feature("cnc")
         if feat.get("builder") and not self.has_feature("audio_settings"):
@@ -428,7 +486,63 @@ class BmapConnection:
 
     def set_anc(self, enabled):
         """Toggle Active Noise Cancellation on/off (bool)."""
+        if self._anc_in_cnc():
+            step, was_on = self._cnc_step_and_flag()
+            if not enabled:
+                self._setget("cnc", bytes([step, 0]))
+                return
+            # Switching ANC on ignores the step and recalls the selected
+            # preset, so the step is written again once ANC is on.
+            if not was_on:
+                self._setget("cnc", bytes([step, 1]))
+            self._setget("cnc", bytes([step, 1]))
+            return
         self._update_audio_settings(anc_toggle=bool(enabled))
+
+    def _anc_in_cnc(self):
+        """Whether ANC on/off is bit 0 of CNC [1.5]'s flags byte (ANC_IN_CNC).
+
+        [1.5] is then [steps, step, flags] (NC 700).
+        """
+        return bool(getattr(self._device, "ANC_IN_CNC", False))
+
+    def _cnc_step_and_flag(self):
+        """Current CNC step and ANC enabled (flags bit 0) from CNC [1.5]."""
+        payload = self._get_payload("cnc")
+        if len(payload) < 3:
+            raise BmapDeviceError("Invalid or empty response")
+        return payload[1], bool(payload[2] & 0x01)
+
+    def _cnc_write_with_anc_on(self, step, enabled, write=None):
+        """Run write (if any) with ANC on, then leave CNC at step, ANC as enabled.
+
+        A [1.5] write that switches ANC on or off ignores its step: switching
+        on recalls the selected preset, switching off keeps the step. So with
+        ANC off, ANC is switched on first, the step is written while ANC is on,
+        and ANC is switched off again, also when write fails. Then the error
+        raised is write's, not one from restoring CNC.
+        """
+        error = None
+
+        def attempt(operation, *args):
+            nonlocal error
+            try:
+                operation(*args)
+            except BaseException as exc:  # Also restore ANC on Ctrl-C.
+                if error is None:
+                    error = exc
+
+        on = bytes([step, 1])
+        if not enabled:
+            attempt(self._setget, "cnc", on)
+        if error is None:
+            if write is not None:
+                attempt(write)
+            attempt(self._setget, "cnc", on)
+        if not enabled:
+            attempt(self._setget, "cnc", bytes([step, 0]))
+        if error is not None:
+            raise error
 
     def set_wind(self, enabled):
         """Toggle Wind Block on/off (bool)."""
@@ -447,11 +561,36 @@ class BmapConnection:
         """Set 3-band equalizer (-10 to +10 each)."""
         feat = self._writable_feature("eq")
         builder = feat.get("builder")
-        for band_id, val in enumerate([bass, mid, treble]):
-            if not -10 <= val <= 10:
-                raise ValueError("EQ value must be -10 to +10")
+        levels = (bass, mid, treble)
+        if any(not -10 <= val <= 10 for val in levels):
+            raise ValueError("EQ value must be -10 to +10")
+        for band_id, val in enumerate(levels):
             payload = builder(val, band_id) if builder else bytes([val & 0xFF, band_id])
             self._setget("eq", payload)
+
+    def set_cnc_presets(self, first, second, third):
+        """Set the three CNC steps the button cycles through (0-10 each).
+
+        Writing [1.15] makes the headphones switch to the selected preset, so
+        the selected index is the preset equal to the current CNC step (else
+        the first), and [1.5] is then written back to keep CNC as it was.
+        The NC 700 refuses a [1.15] write while ANC is off (ERROR InvalidData),
+        so the write runs with ANC on (see _cnc_write_with_anc_on).
+        """
+        steps = [first, second, third]
+        for step in steps:
+            if not 0 <= step <= 10:
+                raise ValueError("CNC preset must be 0-10, got %d" % step)
+        self._writable_feature("cnc_presets")
+        step, enabled = self._cnc_step_and_flag()
+        selected = steps.index(step) if step in steps else 0
+        self._cnc_write_with_anc_on(step, enabled, lambda: self._setget(
+            "cnc_presets", bytes([selected] + steps)))
+
+    def set_cnc_persist(self, enabled):
+        """Set whether the headphones remember the last CNC level (bool)."""
+        builder = self._writable_feature("cnc_persist")["builder"]
+        self._setget("cnc_persist", builder(enabled))
 
     def set_spatial(self, mode):
         """Set spatial audio mode ("off", "room", or "head")."""
@@ -494,7 +633,13 @@ class BmapConnection:
         self._write_mode_from_config(config.mode_idx, config, **overrides)
 
     def set_name(self, new_name):
-        """Set device Bluetooth name (UTF-8, at most MAX_NAME_BYTES bytes)."""
+        """Set device Bluetooth name (UTF-8, at most MAX_NAME_BYTES bytes).
+
+        A device with BOSE_MUSIC_NAMES takes only names the Bose app accepts
+        (check_bose_music_name).
+        """
+        if getattr(self._device, "BOSE_MUSIC_NAMES", False):
+            check_bose_music_name(new_name)
         data = new_name.encode("utf-8")
         if len(data) > MAX_NAME_BYTES:
             raise ValueError(

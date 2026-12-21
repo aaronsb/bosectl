@@ -17,6 +17,7 @@ Capabilities verified:
 from . import parsers
 
 RFCOMM_CHANNEL = 8
+SUPPORTS_ANC_TOGGLE = False
 
 # QC35 requires a GET [0.1] init packet before it responds to anything.
 INIT_PACKET = (0, 1)  # (fblock, func) — sent as GET on connect

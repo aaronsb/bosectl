@@ -112,8 +112,8 @@ class TestParseEQ:
 
 
 class TestParseButtons:
-    def test_from_capture(self):
-        # "1.9": "80090e00094002"
+    def test_qc_ultra2_shortcut(self):
+        # QC Ultra 2 firmware 8.2.20+g34cf029, GET [1.9].
         payload = bytes.fromhex("80090e00094002")
         btn = parse_buttons(payload)
         assert btn is not None
@@ -123,6 +123,7 @@ class TestParseButtons:
         assert btn.event_name == "long_press"
         assert btn.action == 14
         assert btn.action_name == "Disabled"
+        assert btn.supported_actions == ["VPA", "Disabled", "SpotifyGo", "SpatialAudioMode"]
 
     def test_qc35_action_button(self):
         # Real QC35 capture: button 0x10 (Action), single_press, VPA
@@ -134,8 +135,7 @@ class TestParseButtons:
         assert btn.event_name == "single_press"
         assert btn.action == 1
         assert btn.action_name == "VPA"
-        assert "VPA" in btn.supported_actions
-        assert "ANC" in btn.supported_actions
+        assert btn.supported_actions == ["VPA", "ANC"]
 
     def test_too_short(self):
         assert parse_buttons(bytes([0x80])) is None

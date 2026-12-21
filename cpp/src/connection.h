@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <exception>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -18,6 +19,68 @@ namespace bmap {
 
 /// The device name field is 32 bytes on every BMAP device seen so far.
 inline constexpr size_t MAX_NAME_BYTES = 31;
+
+/// The Bose app (validateProductName) allows at most 26 bytes of UTF-8 and only
+/// letters, digits, spaces and the symbols - ' ‘ ’.
+inline constexpr size_t BOSE_MUSIC_MAX_NAME_BYTES = 26;
+
+namespace detail {
+
+/// Whether the Bose app allows code point c in a name, from a subset of its rule.
+///
+/// The Bose app allows any Unicode letter or digit. bosectl allows ASCII
+/// letters and digits and the Latin-1 and Latin Extended-A letters
+/// (U+00C0-U+017F without the signs U+00D7 and U+00F7), the same in all three
+/// languages, so it never sends a name the Bose app would refuse.
+inline bool is_bose_music_name_char(char32_t c) {
+    return (c >= U'0' && c <= U'9') || (c >= U'A' && c <= U'Z') || (c >= U'a' && c <= U'z') || c == U' ' ||
+           c == U'-' || c == U'\'' || c == 0x2018 || c == 0x2019 ||
+           (c >= 0xC0 && c <= 0x17F && c != 0xD7 && c != 0xF7);
+}
+
+/// Decode UTF-8 into code points; returns false for invalid or overlong UTF-8.
+inline bool decode_utf8(const std::string& s, std::vector<char32_t>& out) {
+    static constexpr char32_t smallest[] = {0, 0x80, 0x800, 0x10000};
+    for (size_t i = 0; i < s.size();) {
+        const auto lead = static_cast<unsigned char>(s[i]);
+        size_t extra;
+        if (lead < 0x80) extra = 0;
+        else if ((lead & 0xE0) == 0xC0) extra = 1;
+        else if ((lead & 0xF0) == 0xE0) extra = 2;
+        else if ((lead & 0xF8) == 0xF0) extra = 3;
+        else return false;
+        if (s.size() - i <= extra) return false;
+        char32_t c = lead & (extra == 0 ? 0x7F : 0x7F >> (extra + 1));
+        for (size_t k = 1; k <= extra; ++k) {
+            const auto cont = static_cast<unsigned char>(s[i + k]);
+            if ((cont & 0xC0) != 0x80) return false;
+            c = (c << 6) | (cont & 0x3F);
+        }
+        if (c < smallest[extra]) return false;
+        out.push_back(c);
+        i += extra + 1;
+    }
+    return true;
+}
+
+}  // namespace detail
+
+/// Refuse a name the Bose app would not accept.
+inline void check_bose_music_name(const std::string& name) {
+    if (name.find_first_not_of(' ') == std::string::npos) {
+        throw std::invalid_argument("Name must not be empty");
+    }
+    std::vector<char32_t> chars;
+    if (!detail::decode_utf8(name, chars) ||
+        !std::all_of(chars.begin(), chars.end(), detail::is_bose_music_name_char)) {
+        throw std::invalid_argument(
+            "Name may only have letters, digits, spaces and - ' \u2018 \u2019");
+    }
+    if (name.size() > BOSE_MUSIC_MAX_NAME_BYTES) {
+        throw std::invalid_argument("Name must be at most " +
+            std::to_string(BOSE_MUSIC_MAX_NAME_BYTES) + " bytes of UTF-8");
+    }
+}
 
 namespace detail {
 
@@ -90,6 +153,15 @@ public:
     bool multipoint()                     { return parse_multipoint(get(require(config_.multipoint, "multipoint"))); }
     bool auto_pause()                     { return parse_bool(get(require(config_.auto_pause, "auto_pause"))); }
     bool auto_answer()                    { return parse_bool(get(require(config_.auto_answer, "auto_answer"))); }
+    bool cnc_persist()                    { return parse_bool(get(require(config_.cnc_persist, "cnc_persist"))); }
+
+    // The three CNC steps the headphones' button cycles through
+    // (NC 700 [1.15]: [selected index, step, step, step]).
+    std::array<uint8_t, 3> cnc_presets() {
+        auto p = get(require(config_.cnc_presets, "cnc_presets"));
+        if (p.size() < 4) throw device_error("Invalid or empty response");
+        return {p[1], p[2], p[3]};
+    }
     std::pair<bool, std::string> prompts(){ return parse_voice_prompts(get(require(config_.voice_prompts, "voice_prompts"))); }
     AudioSource source()                 { return parse_source(get(require(config_.source, "source"))); }
     std::string anr()                    { return parse_anr(get(require(config_.anr, "anr"))); }
@@ -131,6 +203,8 @@ public:
         if (name == "sidetone") return config_.sidetone.has_value();
         if (name == "auto_pause") return config_.auto_pause.has_value();
         if (name == "auto_answer") return config_.auto_answer.has_value();
+        if (name == "cnc_presets") return config_.cnc_presets.has_value();
+        if (name == "cnc_persist") return config_.cnc_persist.has_value();
         if (name == "anr") return config_.anr.has_value();
         if (name == "routing") return config_.routing.has_value();
         if (name == "source") return config_.source.has_value();
@@ -195,6 +269,11 @@ public:
 
     void set_cnc(uint8_t level) {
         if (level > 10) throw std::runtime_error("CNC level must be 0-10");
+        if (anc_in_cnc()) {
+            // ANC stays as it was; see cnc_write_with_anc_on.
+            cnc_write_with_anc_on(level, cnc_step_and_flag().second, [] {});
+            return;
+        }
         if (config_.cnc_direct_setget) {
             setget(require(config_.cnc, "cnc"), {level, 1});
             return;
@@ -212,6 +291,19 @@ public:
     }
 
     void set_anc(bool enabled) {
+        if (anc_in_cnc()) {
+            auto cnc = require(config_.cnc, "cnc");
+            auto [step, was_on] = cnc_step_and_flag();
+            if (!enabled) {
+                setget(cnc, {step, 0});
+                return;
+            }
+            // Switching ANC on ignores the step and recalls the selected
+            // preset, so the step is written again once ANC is on.
+            if (!was_on) setget(cnc, {step, 1});
+            setget(cnc, {step, 1});
+            return;
+        }
         update_audio_settings(255, 255, 255, enabled ? 1 : 0);
     }
 
@@ -227,6 +319,10 @@ public:
             for (size_t i = 0; i < 5 && i < p.size(); i++) out[i] = p[i];
             return out;
         }
+        if (anc_in_cnc()) {
+            auto [step, enabled] = cnc_step_and_flag();
+            return {step, 0, 0, 0, static_cast<uint8_t>(enabled ? 1 : 0)};
+        }
         auto mc = current_mode_config();
         return {mc.cnc_level, 0, mc.spatial,
                 static_cast<uint8_t>(mc.wind_block ? 1 : 0),
@@ -235,12 +331,19 @@ public:
 
     void set_eq(int8_t bass, int8_t mid, int8_t treble) {
         auto addr = require(config_.eq, "eq");
+        for (auto value : {bass, mid, treble}) {
+            if (value < -10 || value > 10)
+                throw std::invalid_argument("EQ values must be -10 to +10");
+        }
         for (auto [band_id, val] : std::vector<std::pair<uint8_t,int8_t>>{{0,bass},{1,mid},{2,treble}}) {
             setget(addr, {static_cast<uint8_t>(val), band_id});
         }
     }
 
+    /// A device with bose_music_names takes only names the Bose app accepts
+    /// (check_bose_music_name).
     void set_name(const std::string& new_name) {
+        if (config_.bose_music_names) check_bose_music_name(new_name);
         if (new_name.size() > MAX_NAME_BYTES) {
             throw std::invalid_argument("Name must be at most " +
                 std::to_string(MAX_NAME_BYTES) + " bytes of UTF-8");
@@ -255,6 +358,31 @@ public:
 
     void set_auto_pause(bool on) {
         setget(require(config_.auto_pause, "auto_pause"), {static_cast<uint8_t>(on ? 1 : 0)});
+    }
+
+    // Set the three CNC steps the button cycles through (0-10 each).
+    // Writing [1.15] makes the headphones switch to the selected preset, so
+    // the selected index is the preset equal to the current CNC step (else
+    // the first), and [1.5] is then written back to keep CNC as it was.
+    // The NC 700 refuses a [1.15] write while ANC is off (ERROR InvalidData),
+    // so the write runs with ANC on (see cnc_write_with_anc_on).
+    void set_cnc_presets(uint8_t first, uint8_t second, uint8_t third) {
+        const std::array<uint8_t, 3> steps = {first, second, third};
+        for (auto s : steps)
+            if (s > 10) throw std::invalid_argument("CNC preset must be 0-10");
+        auto presets = require(config_.cnc_presets, "cnc_presets");
+        check_writable(presets);
+        auto [step, enabled] = cnc_step_and_flag();
+        uint8_t selected = 0;
+        for (uint8_t i = 0; i < 3; i++)
+            if (steps[i] == step) { selected = i; break; }
+        cnc_write_with_anc_on(step, enabled, [&] {
+            setget(presets, {selected, first, second, third});
+        });
+    }
+
+    void set_cnc_persist(bool on) {
+        setget(require(config_.cnc_persist, "cnc_persist"), {static_cast<uint8_t>(on ? 1 : 0)});
     }
 
     void set_auto_answer(bool on) {
@@ -351,6 +479,42 @@ private:
     std::unique_ptr<Transport> transport_;
     DeviceConfig config_;
 
+    // Whether ANC on/off is bit 0 of CNC [1.5]'s flags byte
+    // ([steps, step, flags]), as on the NC 700 (config anc_in_cnc).
+    bool anc_in_cnc() const { return config_.anc_in_cnc; }
+
+    // Current CNC step and ANC enabled (flags bit 0) from CNC [1.5].
+    std::pair<uint8_t, bool> cnc_step_and_flag() {
+        auto p = get(require(config_.cnc, "cnc"));
+        if (p.size() < 3) throw device_error("Invalid or empty response");
+        return {p[1], (p[2] & 0x01) != 0};
+    }
+
+    // Run write with ANC on, then leave CNC at step and ANC as enabled.
+    // A [1.5] write that switches ANC on or off ignores its step: switching
+    // on recalls the selected preset, switching off keeps the step. So with
+    // ANC off, ANC is switched on first, the step is written while ANC is on,
+    // and ANC is switched off again, also when write throws.
+    template <typename F>
+    void cnc_write_with_anc_on(uint8_t step, bool enabled, F write) {
+        auto cnc = require(config_.cnc, "cnc");
+        std::exception_ptr first_error;
+        auto attempt = [&](auto operation) {
+            try {
+                operation();
+            } catch (...) {
+                if (!first_error) first_error = std::current_exception();
+            }
+        };
+        if (!enabled) attempt([&] { setget(cnc, {step, 1}); });
+        if (!first_error) {
+            attempt(write);
+            attempt([&] { setget(cnc, {step, 1}); });
+        }
+        if (!enabled) attempt([&] { setget(cnc, {step, 0}); });
+        if (first_error) std::rethrow_exception(first_error);
+    }
+
     static Addr require(const std::optional<Addr>& opt, const char* name) {
         if (!opt) throw unsupported_error(std::string(name) + " not supported on this device");
         return *opt;
@@ -397,7 +561,8 @@ private:
         return check_reply(transport_->send_recv(pkt), addr).payload;
     }
 
-    BmapResponse setget(Addr addr, const std::vector<uint8_t>& payload) {
+    // Refuse a write to an address the config marks read-only.
+    void check_writable(Addr addr) const {
         for (const auto& ro : config_.read_only) {
             if (ro == addr) {
                 throw unsupported_error(
@@ -406,6 +571,10 @@ private:
                     "] but bosectl does not write it yet: no write has been checked on this device");
             }
         }
+    }
+
+    BmapResponse setget(Addr addr, const std::vector<uint8_t>& payload) {
+        check_writable(addr);
         auto pkt = bmap_packet(addr.fblock, addr.func, Operator::SetGet, payload);
         return check_reply(transport_->send_recv(pkt), addr);
     }
@@ -537,7 +706,7 @@ private:
 
     void update_current_mode_config(uint8_t cnc, uint8_t spatial, uint8_t wind, uint8_t anc) {
         if (anc != 255 && !config_.supports_anc_toggle) {
-            throw std::runtime_error("ANC on/off toggle not supported on this device");
+            throw unsupported_error("ANC on/off toggle not supported on this device");
         }
         auto mc = current_mode_config();
         if (!mc.editable) {

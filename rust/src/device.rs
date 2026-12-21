@@ -113,6 +113,8 @@ pub struct DeviceConfig {
     pub notifications: Option<&'static [u8]>,
     /// `status` shows only settings the device has (NC 700), instead of "off" for the rest.
     pub status_supported_only: bool,
+    /// New names must pass the Bose app's check (NC 700); see `check_bose_music_name`.
+    pub bose_music_names: bool,
     pub battery: Option<Addr>,
     /// Component IDs and display labels for multi-cell battery responses.
     pub battery_components: &'static [(u8, &'static str)],
@@ -130,6 +132,10 @@ pub struct DeviceConfig {
     pub sidetone: Option<Addr>,
     pub auto_pause: Option<Addr>,
     pub auto_answer: Option<Addr>,
+    /// CNC presets the button cycles through: [selected, step, step, step] (NC 700 [1.15]).
+    pub cnc_presets: Option<Addr>,
+    /// Remember the last CNC level, bool (NC 700 [1.14]).
+    pub cnc_persist: Option<Addr>,
     /// ANR mode address (QC35: off/high/wind/low at [1.6]).
     pub anr: Option<Addr>,
     pub pairing: Option<Addr>,
@@ -153,6 +159,8 @@ pub struct DeviceConfig {
     /// CNC is written with SETGET [1.5] payload [level, 1] (QC Earbuds);
     /// AudioSettings [31.10] and ModeConfig [31.6] writes are unavailable.
     pub cnc_direct_setget: bool,
+    /// ANC on/off is bit 0 of CNC [1.5]'s flags byte: [steps, step, flags] (NC 700).
+    pub anc_in_cnc: bool,
     /// Addresses the device can read but bosectl refuses to write, because
     /// no write to them has been checked on the hardware.
     pub read_only: &'static [Addr],
@@ -228,6 +236,11 @@ pub fn parse_eq(payload: &[u8]) -> Vec<EqBand> {
     bands
 }
 
+/// Multipoint GET [1.10]: whether multipoint is on (bit 0).
+///
+/// The byte holds three flags, as the Bose app reads them: bit 0 (0x01) on,
+/// bit 1 (0x02) supported, bit 2 (0x04) can be turned off. The Bose app
+/// shows its multipoint switch only when bit 2 is set. See NOTES.md.
 pub fn parse_multipoint(payload: &[u8]) -> bool {
     payload.first().map_or(false, |b| b & 0x01 != 0)
 }
@@ -738,6 +751,8 @@ mod tests {
         assert!(parse_multipoint(&[0x07]));
         assert!(parse_multipoint(&[0x01]));
         assert!(!parse_multipoint(&[0x06]));
+        // The 700: supported and on, but it can't be turned off.
+        assert!(parse_multipoint(&[0x03]));
         assert!(!parse_multipoint(&[]));
     }
 

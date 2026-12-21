@@ -13,6 +13,7 @@ parser and carries no builder — modes can be read and switched, not edited.
 from . import parsers
 
 RFCOMM_CHANNEL = 2
+SUPPORTS_ANC_TOGGLE = False
 
 DEVICE_INFO = {
     "name": "Bose Ultra Open Earbuds",

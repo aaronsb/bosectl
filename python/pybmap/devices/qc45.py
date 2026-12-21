@@ -35,6 +35,7 @@ Capabilities confirmed on hardware:
 from . import parsers
 
 RFCOMM_CHANNEL = 8
+SUPPORTS_ANC_TOGGLE = False
 
 INIT_PACKET = (0, 1)
 
