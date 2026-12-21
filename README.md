@@ -10,6 +10,8 @@
 
 **Control Bose headphones from Linux and macOS — no app, no cloud, no account.**
 
+**[Browse the API reference and hardware guides](https://aaronsb.github.io/bosectl/)** for Python, Rust and C++.
+
 ![bosectl CLI](docs/media/screenshot.png)
 
 Libraries in Python, Rust, and C++ implementing the Bose BMAP protocol
@@ -235,7 +237,8 @@ Device differences (RFCOMM channel, init packets, feature availability) are
 expressed as config data. Devices with new payload layouts can point to
 device-specific parsers and builders.
 
-Full documentation: **[docs/architecture.md](docs/architecture.md)**
+Read the [architecture guide](docs/architecture.md) or
+[build the documentation locally](CONTRIBUTING.md#documentation).
 
 ## How It Works
 

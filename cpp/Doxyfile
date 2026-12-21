@@ -1,0 +1,11 @@
+PROJECT_NAME       = "bosectl C++"
+INPUT              = cpp/src
+FILE_PATTERNS      = *.h
+EXTRACT_ALL        = YES
+EXCLUDE_SYMBOLS    = bmap::detail bmap::detail::*
+CASE_SENSE_NAMES   = NO
+OUTPUT_DIRECTORY   = build/site/cpp
+HTML_OUTPUT        = .
+GENERATE_LATEX     = NO
+HAVE_DOT           = NO
+QUIET              = YES

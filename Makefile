@@ -1,6 +1,6 @@
 # pybmap monorepo — build, test, and publish for Python, Rust, and C++
 
-.PHONY: help all test lint clean \
+.PHONY: help all test lint clean docs \
         python-setup python-test python-lint python-build python-publish \
         rust-test rust-build rust-publish rust-secret \
         cpp-test cpp-build \
@@ -108,6 +108,16 @@ test: python-test rust-test cpp-test ## Run all tests across all languages
 
 lint: python-lint ## Lint all languages
 
+docs: ## Build the guides and all three API references in build/site
+	rm -rf build/site build/api-rust/doc
+	zensical build --clean --strict
+	pdoc --docformat google -o build/site/python ./python/pybmap '!pybmap\.(cli|replay)$$'
+	cargo doc --manifest-path rust/Cargo.toml --locked --lib --no-deps --target-dir build/api-rust
+	mkdir -p build/site/rust
+	cp -R build/api-rust/doc/* build/site/rust/
+	doxygen cpp/Doxyfile
+	python3 scripts/check-docs.py
+
 # ── Release Artifacts ────────────────────────────────────────────────────────
 
 ARCH := $(shell uname -m)
@@ -143,6 +153,7 @@ release: test artifacts ## Run tests, build artifacts, create GitHub release
 # ── Cleanup ─────────────────────────────────────────────────────────────────
 
 clean: ## Remove build artifacts
+	rm -rf build/site build/api-rust
 	rm -rf $(VENV) $(PYTHON_DIR)/dist $(PYTHON_DIR)/build $(PYTHON_DIR)/*.egg-info
 	rm -rf $(PYTHON_DIR)/.pytest_cache $(PYTHON_DIR)/__pycache__
 	cd $(RUST_DIR) && cargo clean 2>/dev/null || true
