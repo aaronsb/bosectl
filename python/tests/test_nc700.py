@@ -67,7 +67,7 @@ class TestNC700Payloads:
         ]
 
     def test_buttons_supported_actions_big_endian(self):
-        btn = nc700.parse_buttons(bytes.fromhex("8005030001208800000080"))
+        btn = parsers.parse_buttons(bytes.fromhex("8005030001208800000080"))
         assert btn.button_name == "Shortcut"
         assert btn.event_name == "press_and_hold"
         assert btn.action_name == "BatteryLevel"

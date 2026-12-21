@@ -38,7 +38,6 @@ Capabilities confirmed on hardware:
 """
 
 from . import parsers
-from ..constants import ACTION_MODES
 
 RFCOMM_CHANNEL = 8
 
@@ -66,23 +65,6 @@ DEVICE_INFO = {
     "product_id": 0x4024,
     "variant": 0x01,
 }
-
-def parse_buttons(payload):
-    """parsers.parse_buttons, with the supported actions read as the Bose app reads them.
-
-    The 700 reports supported actions as a 4-byte big-endian bitmap (the last byte
-    holds actions 0-7): 00 01 20 88 = BatteryLevel, ToggleWakeWord, WindMode,
-    SpotifyGo, which includes its current action.
-    """
-    btn = parsers.parse_buttons(payload)
-    if btn is None:
-        return None
-    bitmap = payload[3:7]
-    value = int.from_bytes(bitmap, "big")
-    supported = [ACTION_MODES.get(i, "unknown(%d)" % i)
-                 for i in range(1, len(bitmap) * 8) if value & (1 << i)]
-    return btn._replace(supported_actions=supported)
-
 
 FEATURES = {
     "battery": {
@@ -121,7 +103,7 @@ FEATURES = {
     },
     "buttons": {
         "addr": (1, 9),
-        "parser": parse_buttons,
+        "parser": parsers.parse_buttons,
         "builder": parsers.build_buttons,
     },
     # Multipoint stays read-only even once the other writes are checked:
