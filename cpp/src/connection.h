@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <exception>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -20,7 +21,7 @@ namespace bmap {
 inline constexpr size_t MAX_NAME_BYTES = 31;
 
 /// The Bose app (validateProductName) allows at most 26 bytes of UTF-8 and only
-/// letters, digits, spaces and the symbols - ' \u2018 \u2019.
+/// letters, digits, spaces and the symbols - ' ‘ ’.
 inline constexpr size_t BOSE_MUSIC_MAX_NAME_BYTES = 26;
 
 namespace detail {
@@ -330,6 +331,10 @@ public:
 
     void set_eq(int8_t bass, int8_t mid, int8_t treble) {
         auto addr = require(config_.eq, "eq");
+        for (auto value : {bass, mid, treble}) {
+            if (value < -10 || value > 10)
+                throw std::invalid_argument("EQ values must be -10 to +10");
+        }
         for (auto [band_id, val] : std::vector<std::pair<uint8_t,int8_t>>{{0,bass},{1,mid},{2,treble}}) {
             setget(addr, {static_cast<uint8_t>(val), band_id});
         }
@@ -493,18 +498,21 @@ private:
     template <typename F>
     void cnc_write_with_anc_on(uint8_t step, bool enabled, F write) {
         auto cnc = require(config_.cnc, "cnc");
-        auto restore = [&] {
-            setget(cnc, {step, 1});
-            if (!enabled) setget(cnc, {step, 0});
+        std::exception_ptr first_error;
+        auto attempt = [&](auto operation) {
+            try {
+                operation();
+            } catch (...) {
+                if (!first_error) first_error = std::current_exception();
+            }
         };
-        try {
-            if (!enabled) setget(cnc, {step, 1});
-            write();
-        } catch (...) {
-            try { restore(); } catch (...) {}
-            throw;
+        if (!enabled) attempt([&] { setget(cnc, {step, 1}); });
+        if (!first_error) {
+            attempt(write);
+            attempt([&] { setget(cnc, {step, 1}); });
         }
-        restore();
+        if (!enabled) attempt([&] { setget(cnc, {step, 0}); });
+        if (first_error) std::rethrow_exception(first_error);
     }
 
     static Addr require(const std::optional<Addr>& opt, const char* name) {

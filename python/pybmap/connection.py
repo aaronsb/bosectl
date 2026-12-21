@@ -44,7 +44,7 @@ def _is_bose_music_name_char(char):
     languages, so it never sends a name the Bose app would refuse.
     """
     code = ord(char)
-    return (char.isascii() and char.isalnum()) or char == " " \
+    return (code < 128 and char.isalnum()) or char == " " \
         or char in BOSE_MUSIC_NAME_SYMBOLS \
         or (0xC0 <= code <= 0x17F and code not in (0xD7, 0xF7))
 
@@ -522,23 +522,27 @@ class BmapConnection:
         and ANC is switched off again, also when write fails. Then the error
         raised is write's, not one from restoring CNC.
         """
-        def restore():
-            self._setget("cnc", bytes([step, 1]))
-            if not enabled:
-                self._setget("cnc", bytes([step, 0]))
+        error = None
 
-        try:
-            if not enabled:
-                self._setget("cnc", bytes([step, 1]))
-            if write is not None:
-                write()
-        except BaseException:  # also Ctrl-C: ANC must not stay switched on
+        def attempt(operation, *args):
+            nonlocal error
             try:
-                restore()
-            except Exception:
-                pass
-            raise
-        restore()
+                operation(*args)
+            except BaseException as exc:  # Also restore ANC on Ctrl-C.
+                if error is None:
+                    error = exc
+
+        on = bytes([step, 1])
+        if not enabled:
+            attempt(self._setget, "cnc", on)
+        if error is None:
+            if write is not None:
+                attempt(write)
+            attempt(self._setget, "cnc", on)
+        if not enabled:
+            attempt(self._setget, "cnc", bytes([step, 0]))
+        if error is not None:
+            raise error
 
     def set_wind(self, enabled):
         """Toggle Wind Block on/off (bool)."""
@@ -557,9 +561,10 @@ class BmapConnection:
         """Set 3-band equalizer (-10 to +10 each)."""
         feat = self._writable_feature("eq")
         builder = feat.get("builder")
-        for band_id, val in enumerate([bass, mid, treble]):
-            if not -10 <= val <= 10:
-                raise ValueError("EQ value must be -10 to +10")
+        levels = (bass, mid, treble)
+        if any(not -10 <= val <= 10 for val in levels):
+            raise ValueError("EQ value must be -10 to +10")
+        for band_id, val in enumerate(levels):
             payload = builder(val, band_id) if builder else bytes([val & 0xFF, band_id])
             self._setget("eq", payload)
 

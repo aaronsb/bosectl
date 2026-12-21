@@ -1,0 +1,11 @@
+# spec: If temporary ANC enable fails, do not send a second enable request. Try to turn ANC back off and report the original error.
+# source: NC 700 fw 1.8.2-11524+e0f7590, NOTES.md [1.5] and nc700-set-cnc-anc-off. Synthetic InvalidData on the first SETGET.
+device nc700
+call set_cnc 4
+send 01 05 01 00
+recv 01 05 03 03 0b 02 00
+send 01 05 02 02 04 01
+recv 01 05 04 01 06
+send 01 05 02 02 04 00
+recv 01 05 03 03 0b 02 00
+result err device-error 6

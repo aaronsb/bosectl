@@ -117,7 +117,7 @@ Product ID `0x4024`, variant `0x01`, firmware 1.8.2-11524+e0f7590.
 - **EQ [1.7]:** A treble adjustment of +1 (`01 02`) on
   `f60a0a00 f60a0001 f60a0002` returned `f60a0a00 f60a0001 f60a0102`.
   Sending `00 02` restored it.
-- **Writes checked:** CNC [1.5], product name [1.2], EQ [1.7] and sidetone
+- **Additional write checks:** CNC [1.5], product name [1.2], EQ [1.7] and sidetone
   [1.11]. Each write was read back and then undone. With notifications on,
   the 700 answers each one directly: a name SETGET with STATUS [1.2] twice in
   one read, each EQ band SETGET with STATUS [1.7] holding all three bands,

@@ -587,15 +587,21 @@ impl<T: Transport> BmapConnection<T> {
         F: FnOnce() -> BmapResult<()>,
     {
         let cnc = self.addr(self.config.cnc)?;
-        let result = if enabled {
-            write()
+        let ready = if enabled {
+            Ok(())
         } else {
-            self.setget(cnc, &[step, 1]).map(|_| ()).and_then(|_| write())
+            self.setget(cnc, &[step, 1]).map(|_| ())
         };
-        let restored = self.setget(cnc, &[step, 1]).map(|_| ()).and_then(|_| {
-            if enabled { Ok(()) } else { self.setget(cnc, &[step, 0]).map(|_| ()) }
+        // Result::and evaluates the restoration even after a failed write
+        // and keeps the first error. Never repeat a failed enable.
+        let result = ready.and_then(|_| {
+            write().and(self.setget(cnc, &[step, 1]).map(|_| ()))
         });
-        result.and(restored)
+        if enabled {
+            result
+        } else {
+            result.and(self.setget(cnc, &[step, 0]).map(|_| ()))
+        }
     }
 
     /// Toggle Wind Block on/off.

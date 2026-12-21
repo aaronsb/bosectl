@@ -1,0 +1,5 @@
+# spec: Validate all three bands before the first write. Bad treble must leave bass and mid unchanged.
+# source: NOTES.md, EQ [1.7] range -10..+10 and the NC 700 three-band reply.
+device nc700
+call set_eq 1 0 -11
+result err invalid-arg
