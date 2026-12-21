@@ -354,14 +354,18 @@ GET response: 3× 4-byte groups [min, max, current, bandId]
 
 #### Button Remapping [1.9]
 
-##### GET Response Format (7+ bytes)
+##### GET Response Format
 ```
 [0]   buttonId          — which physical button
 [1]   buttonEventType   — what gesture triggers it
 [2]   configuredAction  — current assigned action
-[3:7] supportedMask     — bitmask of supported ActionButtonMode values
+[3:7] supportedMask     — big-endian bitmask of supported ActionButtonMode values
 [7:]  unavailableMask   — bitmask of unavailable modes (optional)
 ```
+
+Bit N represents action N, counting from the least significant bit of the
+last byte of the supported mask. The QC35 reply `10 04 01 07` has a one-byte
+mask. The library skips bit 0 (NotConfigured) and reports VPA and ANC.
 
 ##### SETGET Payload (3 bytes)
 ```
@@ -413,14 +417,14 @@ GET response: 3× 4-byte groups [min, max, current, bandId]
 ##### Current Config (QC Ultra 2)
 ```
 Button 0x80 (Shortcut), long_press → Disabled
-Supported actions: SwitchDevice, TrackBack, unknown(22), unknown(25)
+Supported actions: VPA, Disabled, SpotifyGo, SpatialAudioMode
 Raw: 80090e00094002
 ```
 
-**Note:** Button remapping via SETGET is confirmed to accept payloads (tested echo-back)
-but has not been tested with actual mode changes yet. The supported action bitmask
-indicates only a few actions are available for this button/event combo.
-To remap: `bose raw "01 09 02 03 80 09 08"` (Shortcut, long_press → SwitchDevice)
+Firmware `8.2.20+g34cf029` returns this payload for GET `01 09 01 00`.
+The mask `00 09 40 02` sets bits 1, 14, 16 and 19. Bit 14 matches the
+current action, Disabled. Earlier SETGET tests confirmed that the device
+echoes the request. The effect on the physical shortcut remains unverified.
 
 ## What Requires Authentication (Blocked)
 
