@@ -115,6 +115,8 @@ docs: ## Build the guides and all three API references in build/site
 	cargo doc --manifest-path rust/Cargo.toml --locked --lib --no-deps --target-dir build/api-rust
 	mkdir -p build/site/rust
 	cp -R build/api-rust/doc/* build/site/rust/
+	# rustdoc's help and settings pages link back to the documentation root.
+	printf '%s\n' '<!doctype html><title>bmap</title><meta http-equiv="refresh" content="0;url=bmap/"><a href="bmap/">bmap</a>' > build/site/rust/index.html
 	doxygen cpp/Doxyfile
 	python3 scripts/check-docs.py
 
