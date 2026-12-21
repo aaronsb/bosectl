@@ -1537,10 +1537,13 @@ mod tests {
     }
 
     #[test]
-    fn test_prince_set_anc_rejects_missing_toggle() {
-        let t = MockTransport::new();
-        let dev = BmapConnection::new(t, devices::qc_prince());
-        assert!(dev.set_anc(false).is_err());
+    fn test_set_anc_rejects_missing_toggle_before_sending() {
+        for name in ["qc45", "qc_prince", "qc35", "qc_earbuds", "ultra_open"] {
+            let config = devices::get_device(name).unwrap();
+            let dev = BmapConnection::new(MockTransport::new(), config);
+            assert!(matches!(dev.set_anc(false), Err(BmapError::Unsupported(_))), "{}", name);
+            assert!(dev.transport.sent.borrow().is_empty(), "{}", name);
+        }
     }
 
     // ── Free slot / profile lookup / address check (mirror Python) ─────

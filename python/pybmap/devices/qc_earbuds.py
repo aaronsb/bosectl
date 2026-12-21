@@ -22,6 +22,7 @@ Auth notes:
 from . import parsers
 
 RFCOMM_CHANNEL = 8
+SUPPORTS_ANC_TOGGLE = False
 
 DEVICE_INFO = {
     "name": "Bose QC Earbuds",

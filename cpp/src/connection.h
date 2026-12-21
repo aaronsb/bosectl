@@ -706,7 +706,7 @@ private:
 
     void update_current_mode_config(uint8_t cnc, uint8_t spatial, uint8_t wind, uint8_t anc) {
         if (anc != 255 && !config_.supports_anc_toggle) {
-            throw std::runtime_error("ANC on/off toggle not supported on this device");
+            throw unsupported_error("ANC on/off toggle not supported on this device");
         }
         auto mc = current_mode_config();
         if (!mc.editable) {
