@@ -217,8 +217,13 @@ inline DeviceConfig nc700() {
     c.buttons = Addr{1, 9};
     c.multipoint = Addr{1, 10};
     c.sidetone = Addr{1, 11};
-    c.supports_anc_toggle = false;
     c.cnc_direct_setget = true;
+    // ANC on/off is the enabled byte of [1.5]: SETGET [step, 0] turns it off
+    // and the Bose app then shows noise cancelling off.
+    c.supports_anc_toggle = true;
+    c.anc_in_cnc = true;
+    c.cnc_presets = Addr{1, 15};
+    c.cnc_persist = Addr{1, 14};
     c.bose_music_names = true;
     // Multipoint [1.10]: the 700 answers 03, so it reports that multipoint
     // can't be turned off (bit 2 clear), and the Bose app shows no
