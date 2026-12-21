@@ -401,6 +401,7 @@ public:
 
     void set_prompts(bool enabled) {
         auto addr = require(config_.voice_prompts, "voice_prompts");
+        check_writable(addr);
         auto payload = get(addr);
         uint8_t lang = payload.empty() ? 0 : (payload[0] & 0x1F);
         uint8_t byte0 = ((enabled ? 1 : 0) << 5) | lang;
@@ -633,6 +634,7 @@ private:
             setget(*config_.audio_settings, p);
             return;
         }
+        require(config_.mode_config, "mode_config");
         update_current_mode_config(cnc, spatial, wind, anc);
     }
 

@@ -649,6 +649,7 @@ impl<T: Transport> BmapConnection<T> {
             self.setget(addr, &payload)?;
             Ok(())
         } else {
+            self.addr(self.config.mode_config)?;
             self.update_current_mode_config(cnc, spatial, wind, anc)
         }
     }
@@ -656,6 +657,7 @@ impl<T: Transport> BmapConnection<T> {
     /// Toggle voice prompts. Preserves current language.
     pub fn set_prompts(&self, enabled: bool) -> BmapResult<()> {
         let addr = self.addr(self.config.voice_prompts)?;
+        self.check_writable(addr)?;
         let payload = self.get(addr)?;
         let lang = payload.first().map_or(0, |b| b & 0x1F);
         let byte0 = ((if enabled { 1u8 } else { 0 }) << 5) | lang;
@@ -946,6 +948,13 @@ mod tests {
     #[test]
     fn test_battery() {
         assert_eq!(mock_qc_ultra2().battery().unwrap(), 80);
+    }
+
+    #[test]
+    fn test_qc_ultra_refuses_prompt_write_before_sending() {
+        let dev = BmapConnection::new(MockTransport::new(), devices::qc_ultra());
+        assert!(matches!(dev.set_prompts(false), Err(BmapError::Unsupported(_))));
+        assert!(dev.transport.sent.borrow().is_empty());
     }
 
     fn nc700_with(responses: &[(u8, u8, &[u8])]) -> BmapConnection<MockTransport> {
